@@ -96,40 +96,78 @@ download_to_stdout() {
 }
 
 validate_package() {
-    [ -s "$MY_TMP_FILE" ] || { say 'Validation: empty package'; return 1; }
+    [ -s "$MY_TMP_FILE" ] || return 1
     if [ "$PKG_TYPE" = 'ipk' ]; then
-        CONTROL_DIR=$(mktemp -d /tmp/alternativesoftcammanager_control.XXXXXX) || return 1
-        if ! (
-            if [ "$(head -c 7 "$MY_TMP_FILE" 2>/dev/null)" = '!<arch>' ]; then
-                CONTROL_ARCHIVE=$(ar t "$MY_TMP_FILE" 2>/dev/null | sed 's:/$::' | grep '^control\.tar\.gz$\|^control\.tar\.xz$' | head -n 1)
-                [ -n "$CONTROL_ARCHIVE" ] || { say 'Validation: AR control archive not found'; exit 1; }
-                ar p "$MY_TMP_FILE" "$CONTROL_ARCHIVE" > "$CONTROL_DIR/archive" || { say 'Validation: AR extraction failed'; exit 1; }
-            else
-                CONTROL_MEMBER=$(tar -tzf "$MY_TMP_FILE" 2>/dev/null | grep -E '^(\./)?control\.tar\.(gz|xz)$' | head -n 1)
-                [ -n "$CONTROL_MEMBER" ] || { say 'Validation: unsupported package format or missing control archive'; exit 1; }
-                CONTROL_ARCHIVE=${CONTROL_MEMBER##*/}
-                tar -xOzf "$MY_TMP_FILE" "$CONTROL_MEMBER" > "$CONTROL_DIR/archive" || exit 1
-            fi
-            case "$CONTROL_ARCHIVE" in
-                *.gz) gzip -dc "$CONTROL_DIR/archive" > "$CONTROL_DIR/control.tar" || exit 1 ;;
-                *.xz) xz -dc "$CONTROL_DIR/archive" > "$CONTROL_DIR/control.tar" || exit 1 ;;
-            esac
-            CONTROL_MEMBER=$(tar -tf "$CONTROL_DIR/control.tar" | grep -E '^(\./)?control$' | head -n 1)
-            [ -n "$CONTROL_MEMBER" ] || { say 'Validation: control file not found'; exit 1; }
-            tar -xOf "$CONTROL_DIR/control.tar" "$CONTROL_MEMBER" > "$CONTROL_DIR/control" || { say 'Validation: control extraction failed'; exit 1; }
-            CONTROL_NAME=$(sed -n 's/^Package: *//p' "$CONTROL_DIR/control" | head -n 1 | tr -d '\r')
-            CONTROL_VERSION=$(sed -n 's/^Version: *//p' "$CONTROL_DIR/control" | head -n 1 | tr -d '\r')
-            CONTROL_ARCH=$(sed -n 's/^Architecture: *//p' "$CONTROL_DIR/control" | head -n 1 | tr -d '\r')
-            [ "$CONTROL_NAME" = "$PACKAGE_NAME" ] || { say "Validation: package name mismatch ($CONTROL_NAME)"; exit 1; }
-            [ "$CONTROL_VERSION" = "$PLUGIN_VERSION" ] || { say "Validation: version mismatch ($CONTROL_VERSION)"; exit 1; }
-            [ "$CONTROL_ARCH" = 'all' ] || [ "$CONTROL_ARCH" = "$ARCH" ] || { say "Validation: architecture mismatch ($CONTROL_ARCH)"; exit 1; }
-            say 'Package metadata validation passed.'
-        ); then
-            rm -rf "$CONTROL_DIR"
-            return 1
-        fi
-        rm -rf "$CONTROL_DIR"
-        return 0
+        [ -n "$PYTHON_CMD" ] || { say 'Validation: Python not found'; return 1; }
+        "$PYTHON_CMD" - "$MY_TMP_FILE" "$PACKAGE_NAME" "$PLUGIN_VERSION" "$ARCH" <<'PYVALIDATE'
+from __future__ import print_function
+import sys, tarfile, io, subprocess
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+def member(t, name):
+    matches = [m for m in t.getmembers() if m.name in (name, './' + name)]
+    require(len(matches) == 1 and matches[0].isfile(), 'missing or invalid ' + name)
+    return t.extractfile(matches[0]).read()
+
+def archive(blob, name):
+    if name.endswith('.xz'):
+        p = subprocess.Popen(['xz', '-dc'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        blob, _ = p.communicate(blob)
+        require(p.returncode == 0, 'xz decompression failed')
+    return tarfile.open(fileobj=io.BytesIO(blob), mode='r:*')
+
+try:
+    path, expected, version, arch = sys.argv[1:]
+    with open(path, 'rb') as f:
+        raw = f.read()
+    entries = {}
+    if raw.startswith(b'!<arch>\n'):
+        pos = 8
+        while pos < len(raw):
+            h = raw[pos:pos+60]
+            require(len(h) == 60 and h[58:60] == b'`\n', 'invalid AR header')
+            name = h[:16].strip().rstrip(b'/').decode('ascii')
+            size = int(h[48:58].strip())
+            start = pos + 60
+            require(size >= 0 and start + size <= len(raw), 'truncated AR member')
+            require(name not in entries, 'duplicate AR member')
+            entries[name] = raw[start:start+size]
+            pos = start + size + (size % 2)
+        require(pos == len(raw), 'invalid AR padding')
+    else:
+        with archive(raw, '') as t:
+            for m in t.getmembers():
+                name = m.name[2:] if m.name.startswith('./') else m.name
+                if name == 'debian-binary' or name.startswith(('control.tar', 'data.tar')):
+                    require(m.isfile() and name not in entries, 'invalid package member')
+                    entries[name] = t.extractfile(m).read()
+    require(entries.get('debian-binary', b'').strip() == b'2.0', 'invalid debian-binary')
+    for prefix in ('control', 'data'):
+        names = [n for n in entries if n in (prefix+'.tar.gz', prefix+'.tar.xz', prefix+'.tar')]
+        require(len(names) == 1, 'missing or ambiguous ' + prefix + ' archive')
+        with archive(entries[names[0]], names[0]) as t:
+            if prefix == 'control':
+                control = member(t, 'control').decode('utf-8')
+            else:
+                require(bool(t.getmembers()), 'empty data archive')
+    fields = {}
+    for line in control.splitlines():
+        if line and not line[0].isspace() and ':' in line:
+            k, v = line.split(':', 1)
+            require(k not in fields, 'duplicate control field: ' + k)
+            fields[k] = v.strip()
+    require(fields.get('Package') == expected, 'package name mismatch')
+    require(fields.get('Version') == version, 'version mismatch')
+    require(fields.get('Architecture') in ('all', arch), 'architecture mismatch')
+    print('Package metadata validation passed.')
+except Exception as exc:
+    print('Validation: %s' % exc)
+    sys.exit(1)
+PYVALIDATE
+        return $?
     fi
     have dpkg-deb || return 1
     dpkg-deb --info "$MY_TMP_FILE" >/dev/null 2>&1 || return 1
