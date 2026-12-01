@@ -96,29 +96,39 @@ download_to_stdout() {
 }
 
 validate_package() {
-    [ -s "$MY_TMP_FILE" ] || return 1
+    [ -s "$MY_TMP_FILE" ] || { say 'Validation: empty package'; return 1; }
     if [ "$PKG_TYPE" = 'ipk' ]; then
-        [ "$(head -c 7 "$MY_TMP_FILE" 2>/dev/null)" = '!<arch>' ] || return 1
-        if have ar && have tar; then
-            CONTROL_DIR="/tmp/alternativesoftcammanager_control_$$"
-            mkdir -p "$CONTROL_DIR" || return 1
-            CONTROL_ARCHIVE=$(ar t "$MY_TMP_FILE" 2>/dev/null | grep '^control.tar' | head -n 1)
-            [ -n "$CONTROL_ARCHIVE" ] || { rm -rf "$CONTROL_DIR"; return 1; }
-            ar p "$MY_TMP_FILE" "$CONTROL_ARCHIVE" > "$CONTROL_DIR/$CONTROL_ARCHIVE" || { rm -rf "$CONTROL_DIR"; return 1; }
+        CONTROL_DIR=$(mktemp -d /tmp/alternativesoftcammanager_control.XXXXXX) || return 1
+        if ! (
+            if [ "$(head -c 7 "$MY_TMP_FILE" 2>/dev/null)" = '!<arch>' ]; then
+                CONTROL_ARCHIVE=$(ar t "$MY_TMP_FILE" 2>/dev/null | sed 's:/$::' | grep '^control\.tar\.gz$\|^control\.tar\.xz$' | head -n 1)
+                [ -n "$CONTROL_ARCHIVE" ] || { say 'Validation: AR control archive not found'; exit 1; }
+                ar p "$MY_TMP_FILE" "$CONTROL_ARCHIVE" > "$CONTROL_DIR/archive" || { say 'Validation: AR extraction failed'; exit 1; }
+            else
+                CONTROL_MEMBER=$(tar -tzf "$MY_TMP_FILE" 2>/dev/null | grep -E '^(\./)?control\.tar\.(gz|xz)$' | head -n 1)
+                [ -n "$CONTROL_MEMBER" ] || { say 'Validation: unsupported package format or missing control archive'; exit 1; }
+                CONTROL_ARCHIVE=${CONTROL_MEMBER##*/}
+                tar -xOzf "$MY_TMP_FILE" "$CONTROL_MEMBER" > "$CONTROL_DIR/archive" || exit 1
+            fi
             case "$CONTROL_ARCHIVE" in
-                *.gz) tar -xzf "$CONTROL_DIR/$CONTROL_ARCHIVE" -C "$CONTROL_DIR" ./control 2>/dev/null || tar -xzf "$CONTROL_DIR/$CONTROL_ARCHIVE" -C "$CONTROL_DIR" control 2>/dev/null ;;
-                *.xz) tar -xJf "$CONTROL_DIR/$CONTROL_ARCHIVE" -C "$CONTROL_DIR" ./control 2>/dev/null || tar -xJf "$CONTROL_DIR/$CONTROL_ARCHIVE" -C "$CONTROL_DIR" control 2>/dev/null ;;
-                *) rm -rf "$CONTROL_DIR"; return 1 ;;
+                *.gz) gzip -dc "$CONTROL_DIR/archive" > "$CONTROL_DIR/control.tar" || exit 1 ;;
+                *.xz) xz -dc "$CONTROL_DIR/archive" > "$CONTROL_DIR/control.tar" || exit 1 ;;
             esac
-            [ -f "$CONTROL_DIR/control" ] || { rm -rf "$CONTROL_DIR"; return 1; }
-            CONTROL_NAME=$(sed -n 's/^Package: *//p' "$CONTROL_DIR/control" | head -n 1)
-            CONTROL_VERSION=$(sed -n 's/^Version: *//p' "$CONTROL_DIR/control" | head -n 1)
-            CONTROL_ARCH=$(sed -n 's/^Architecture: *//p' "$CONTROL_DIR/control" | head -n 1)
+            CONTROL_MEMBER=$(tar -tf "$CONTROL_DIR/control.tar" | grep -E '^(\./)?control$' | head -n 1)
+            [ -n "$CONTROL_MEMBER" ] || { say 'Validation: control file not found'; exit 1; }
+            tar -xOf "$CONTROL_DIR/control.tar" "$CONTROL_MEMBER" > "$CONTROL_DIR/control" || { say 'Validation: control extraction failed'; exit 1; }
+            CONTROL_NAME=$(sed -n 's/^Package: *//p' "$CONTROL_DIR/control" | head -n 1 | tr -d '\r')
+            CONTROL_VERSION=$(sed -n 's/^Version: *//p' "$CONTROL_DIR/control" | head -n 1 | tr -d '\r')
+            CONTROL_ARCH=$(sed -n 's/^Architecture: *//p' "$CONTROL_DIR/control" | head -n 1 | tr -d '\r')
+            [ "$CONTROL_NAME" = "$PACKAGE_NAME" ] || { say "Validation: package name mismatch ($CONTROL_NAME)"; exit 1; }
+            [ "$CONTROL_VERSION" = "$PLUGIN_VERSION" ] || { say "Validation: version mismatch ($CONTROL_VERSION)"; exit 1; }
+            [ "$CONTROL_ARCH" = 'all' ] || [ "$CONTROL_ARCH" = "$ARCH" ] || { say "Validation: architecture mismatch ($CONTROL_ARCH)"; exit 1; }
+            say 'Package metadata validation passed.'
+        ); then
             rm -rf "$CONTROL_DIR"
-            [ "$CONTROL_NAME" = "$PACKAGE_NAME" ] || return 1
-            [ "$CONTROL_VERSION" = "$PLUGIN_VERSION" ] || return 1
-            [ "$CONTROL_ARCH" = 'all' ] || [ "$CONTROL_ARCH" = "$ARCH" ] || return 1
+            return 1
         fi
+        rm -rf "$CONTROL_DIR"
         return 0
     fi
     have dpkg-deb || return 1
